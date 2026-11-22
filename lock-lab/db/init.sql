@@ -14,6 +14,30 @@ VALUES ('A-01', 'WIDGET-X', 100),
 ON CONFLICT (location_id) DO NOTHING;
 
 -- ---------------------------------------------------------------------------
+-- 提交凭据：与库存变更写在同一个事务里。
+--
+-- 客户端在 COMMIT 之后断线时，无法仅凭“没收到确认”判断回滚——COMMIT 可能
+-- 已经在数据库里生效。只要本行存在，就证明该轮该笔调拨的事务确实提交过；
+-- 本行不存在且事务已 abort，才证明回滚。行随事务原子地产生/消失，不受之后
+-- 重置库存或新一轮实验影响，因此旧轮次始终可以按 (run_id, transfer_key) 复核。
+-- xid 为 64 位事务号（txid_current()），用于在凭据缺失时查询 txid_status()。
+-- ---------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS transfer_commit_log (
+    run_id        TEXT        NOT NULL,
+    transfer_key  TEXT        NOT NULL,
+    transfer_id   TEXT        NOT NULL,
+    xid           BIGINT      NOT NULL,
+    from_location TEXT        NOT NULL,
+    to_location   TEXT        NOT NULL,
+    qty           INTEGER     NOT NULL,
+    recorded_at   TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
+    PRIMARY KEY (run_id, transfer_key)
+);
+
+CREATE INDEX IF NOT EXISTS transfer_commit_log_xid_idx
+    ON transfer_commit_log (xid);
+
+-- ---------------------------------------------------------------------------
 -- 实际等待关系观测视图：一条记录 = “blocked_app 正被 blocking_app 阻塞”
 --
 -- 关键点：PostgreSQL 15 中，行级锁(FOR UPDATE)的等待者在 pg_locks 里只留下

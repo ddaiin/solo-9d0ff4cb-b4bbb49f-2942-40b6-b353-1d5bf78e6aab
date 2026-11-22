@@ -44,6 +44,7 @@
   .tag { display:inline-block; padding:1px 8px; border-radius:999px; font-size:12px; font-weight:600; }
   .tag.committed { background:rgba(74,222,128,.18); color:var(--green); }
   .tag.rolled_back { background:rgba(248,113,113,.18); color:var(--red); }
+  .tag.pending_verification { background:rgba(251,191,36,.2); color:var(--amber); }
   .tag.running { background:rgba(56,189,248,.18); color:var(--accent); }
   .tag.done { background:rgba(148,163,184,.18); color:var(--muted); }
   .muted { color:var(--muted); }
@@ -92,7 +93,8 @@
   </section>
 
   <section id="runPanel" class="panel" style="display:none;">
-    <h2>② 本轮结果 <small class="muted" id="runMeta"></small></h2>
+    <h2>② 本轮结果 <small class="muted" id="runMeta"></small>
+      <button id="verifyAllBtn" class="ghost" style="float:right;padding:4px 12px;font-size:12px">只读重新核实本轮</button></h2>
     <div id="verdict"></div>
     <div class="kv" id="runKV"></div>
     <div style="margin-top:16px;" class="workers" id="workers"></div>
@@ -161,6 +163,20 @@ $('cancelBtn').onclick = async () => {
   await api(`/api/runs/${currentRunId}/cancel`, {method:'POST'}).catch(()=>{});
 };
 
+$('verifyAllBtn').onclick = async () => {
+  if (!currentRunId) return;
+  const btn = $('verifyAllBtn');
+  btn.disabled = true; btn.textContent = '核实中…';
+  try {
+    const d = await api(`/api/runs/${currentRunId}/verify`, {
+      method: 'POST', headers: {'Content-Type':'application/json'}, body: '{}',
+    });
+    renderRun(d.run);
+    loadHistory();
+  } catch (e) { $('formMsg').textContent = e.message; }
+  finally { btn.disabled = false; btn.textContent = '只读重新核实本轮'; }
+};
+
 async function poll(id) {
   let r;
   try { r = await api(`/api/runs/${id}`); } catch(e) { return; }
@@ -172,17 +188,36 @@ async function poll(id) {
   }
 }
 
+function resultLabel(r) {
+  const map = { committed: '已提交', rolled_back: '已回滚', pending_verification: '待核实' };
+  return map[r] || r || '—';
+}
+
 function verdictHtml(r) {
   if (r.status === 'running')
     return '<div class="banner warn pulse">⏳ 实验进行中，正在从数据库采集等待关系…</div>';
   if (r.db_declared_deadlock)
     return `<div class="banner deadlock">💀 数据库判定死锁（SQLSTATE 40P01）：被回滚的一笔是 <b>${esc(r.deadlock_victim)}</b>，另一笔正常提交。等待环见下方采样。</div>`;
   const results = Object.values(r.workers).map(w => w.result);
+  if (results.includes('pending_verification'))
+    return '<div class="banner warn">🟡 有调拨单在 COMMIT 前后断线，数据库里的实际结局<b>待核实</b>：下方卡片给出提交凭据/事务状态；可点“重新核实”再查。</div>';
   if (results.every(x => x === 'committed'))
     return '<div class="banner ok">✅ 未发生死锁：两笔调拨均已提交（相同次序下表现为排队等待后依次放行）。</div>';
   if (results.includes('rolled_back'))
     return '<div class="banner warn">⚠️ 存在回滚但数据库未判定为死锁（通常是 lock_timeout 或手动取消），具体原因见调拨单卡片。</div>';
   return '<div class="banner warn">本轮未正常完成。</div>';
+}
+
+function verificationHtml(w) {
+  const v = w.verification;
+  if (!v) return '';
+  const cred = v.credential
+    ? `已找到（xid=${esc(v.credential.xid)}，记录于 ${esc(v.credential.recorded_at)}）`
+    : '未找到';
+  return `<div class="k">提交凭据</div><div>${cred}</div>
+    <div class="k">事务状态</div><div class="mono">${esc(v.txid_status ?? '未查')}</div>
+    <div class="k">原会话是否仍在</div><div>${v.session_alive === null || v.session_alive === undefined ? '未查' : (v.session_alive ? '仍在（不能判回滚）' : '已结束')}</div>
+    <div class="k">最近核实</div><div>${esc(v.checked_at)}（${v.trigger === 'manual' ? '手动' : '自动'}）${v.error ? ' · ' + esc(v.error) : ''}</div>`;
 }
 
 function renderRun(r) {
@@ -199,8 +234,15 @@ function renderRun(r) {
   $('workers').innerHTML = Object.values(r.workers).sort((a,b)=>a.key.localeCompare(b.key)).map(w => {
     const t = r.transfers[w.key];
     const tag = w.phase === 'done'
-      ? `<span class="tag ${esc(w.result || 'done')}">${esc(w.result || w.phase)}</span>`
+      ? `<span class="tag ${esc(w.result || 'done')}">${esc(resultLabel(w.result))}</span>`
       : `<span class="tag running">${esc(w.phase)}</span>`;
+    const source = w.result_source ? `（依据：${esc({
+      'client-ack': '客户端收到提交确认',
+      'commit-credential': '提交凭据',
+      'txid-status': '事务状态',
+      'server-error': '数据库错误',
+      'client-error': '客户端错误',
+    }[w.result_source] || w.result_source)}）` : '';
     return `<div class="worker">
       <h3>${esc(w.key)} · ${esc(t.id)}（${esc(t.from)} → ${esc(t.to)}，${t.qty} 件） ${tag}</h3>
       <div class="kv">
@@ -209,8 +251,10 @@ function renderRun(r) {
         <div class="k">计划加锁顺序</div><div>${(w.lock_sequence||[]).map(esc).join(' → ') || '—'}</div>
         <div class="k">已获锁库位</div><div>${(w.locks_acquired||[]).map(esc).join(', ') || '—'}</div>
         <div class="k">SQLSTATE</div><div>${esc(w.sqlstate || '—')}</div>
-        <div class="k">结局说明</div><div>${esc(w.message || '进行中…')}</div>
+        <div class="k">结局说明</div><div>${esc(w.message || '进行中…')}${source}</div>
+        ${verificationHtml(w)}
       </div>
+      ${w.result === 'pending_verification' ? `<button class="ghost" style="margin-top:8px" onclick="reverify('${esc(w.key)}')">重新核实</button>` : ''}
       <details style="margin-top:8px"><summary class="muted">内部时间线</summary>
         <div class="mono muted">${(w.timeline||[]).map(x => `${x.t}s ${esc(x.phase)}`).join('<br>')}</div>
       </details></div>`;
@@ -255,7 +299,7 @@ async function loadHistory() {
   if (!items.length) { $('history').innerHTML = '<p class="muted">暂无历史</p>'; return; }
   $('history').innerHTML = items.map(x =>
     `<button class="hist-btn" data-id="${x.run_id}">
-       ${x.db_declared_deadlock ? '💀 死锁' : (x.status==='cancelled' ? '⚠️ 取消/超时' : '✅ 无死锁')}
+       ${x.pending_verification ? '🟡 待核实' : (x.db_declared_deadlock ? '💀 死锁' : (x.status==='cancelled' ? '⚠️ 取消/超时' : '✅ 无死锁'))}
        ｜${x.lock_order === 'same' ? '相同次序' : '相反次序'}｜run=${x.run_id}
        ${x.deadlock_victim ? '｜回滚 '+esc(x.deadlock_victim) : ''}
        <br><small>${esc(x.created_at)} · 状态 ${esc(x.status)}</small></button>`).join('');
@@ -266,6 +310,18 @@ async function loadHistory() {
     renderRun(r);
     window.scrollTo({top:0, behavior:'smooth'});
   });
+}
+
+async function reverify(key) {
+  if (!currentRunId) return;
+  try {
+    const d = await api(`/api/runs/${currentRunId}/verify`, {
+      method: 'POST', headers: {'Content-Type':'application/json'},
+      body: JSON.stringify({transfer: key}),
+    });
+    renderRun(d.run);
+    loadHistory();
+  } catch (e) { $('formMsg').textContent = e.message; }
 }
 loadHistory();
 </script>
